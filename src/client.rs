@@ -784,4 +784,63 @@ mod tests {
 
         Ok(())
     }
+
+    #[test_log::test]
+    fn delete_playback_stream_once() -> anyhow::Result<()> {
+        let client =
+            Client::from_env(random_client_name()).context("connecting to PulseAudio server")?;
+
+        let params = protocol::PlaybackStreamParams {
+            sample_spec: protocol::SampleSpec {
+                format: protocol::SampleFormat::S16Le,
+                channels: 2,
+                sample_rate: 48000,
+            },
+            channel_map: protocol::ChannelMap::stereo(),
+            ..Default::default()
+        };
+        let silence = |buf: &mut [u8]| {
+            buf.fill(0);
+            buf.len()
+        };
+
+        let first =
+            block_on(client.create_playback_stream(params.clone(), silence.as_playback_source()))?;
+        let clone = first.clone();
+        block_on(first.delete())?;
+
+        // PipeWire gives this one the channel the first had.
+        let second = block_on(client.create_playback_stream(params, silence.as_playback_source()))?;
+        drop(clone);
+        block_on(second.timing_info())?;
+
+        Ok(())
+    }
+
+    #[test_log::test]
+    fn delete_record_stream_once() -> anyhow::Result<()> {
+        let client =
+            Client::from_env(random_client_name()).context("connecting to PulseAudio server")?;
+
+        let params = protocol::RecordStreamParams {
+            sample_spec: protocol::SampleSpec {
+                format: protocol::SampleFormat::S16Le,
+                channels: 2,
+                sample_rate: 48000,
+            },
+            channel_map: protocol::ChannelMap::stereo(),
+            ..Default::default()
+        };
+
+        let first = block_on(client.create_record_stream(params.clone(), |_: &[u8]| ()))?;
+        let clone = first.clone();
+        block_on(first.delete())?;
+
+        // PipeWire gives this one the channel the first had.
+        let second = block_on(client.create_record_stream(params, |_: &[u8]| ()))?;
+        drop(clone);
+        block_on(second.timing_info())?;
+
+        Ok(())
+    }
 }

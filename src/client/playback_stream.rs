@@ -1,4 +1,5 @@
 use std::ffi::CString;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time;
 
@@ -19,6 +20,7 @@ pub struct PlaybackStream(Arc<InnerPlaybackStream>);
 struct InnerPlaybackStream {
     handle: ReactorHandle,
     info: protocol::CreatePlaybackStreamReply,
+    deleted: AtomicBool,
     eof_notify: futures::future::Shared<oneshot::Receiver<()>>,
 }
 
@@ -44,6 +46,7 @@ impl PlaybackStream {
         Ok(Self(Arc::new(InnerPlaybackStream {
             handle,
             info,
+            deleted: AtomicBool::new(false),
             eof_notify: eof_rx.shared(),
         })))
     }
@@ -164,11 +167,22 @@ impl PlaybackStream {
     }
 
     /// Deletes the stream from the server.
+    ///
+    /// If a clone already asked for that, this returns `Ok` without waiting for it to finish.
     pub async fn delete(self) -> ClientResult<()> {
-        self.0
-            .handle
-            .delete_playback_stream(self.0.info.channel)
-            .await
+        self.0.delete().await
+    }
+}
+
+impl InnerPlaybackStream {
+    /// Deletes the stream unless that was already asked for. The server can give the channel of a
+    /// deleted stream to the next one, which a second delete would hit instead.
+    async fn delete(&self) -> ClientResult<()> {
+        if self.deleted.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        self.handle.delete_playback_stream(self.info.channel).await
     }
 }
 
@@ -176,9 +190,6 @@ impl Drop for InnerPlaybackStream {
     fn drop(&mut self) {
         // Sends the delete command to the server, but doesn't wait for the
         // response.
-        let _ = self
-            .handle
-            .delete_playback_stream(self.info.channel)
-            .now_or_never();
+        let _ = self.delete().now_or_never();
     }
 }

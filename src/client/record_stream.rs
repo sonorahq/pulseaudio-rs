@@ -1,4 +1,11 @@
-use std::{ffi::CString, sync::Arc, time};
+use std::{
+    ffi::CString,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time,
+};
 
 use futures::{channel::oneshot, FutureExt as _};
 
@@ -15,6 +22,7 @@ pub struct RecordStream(Arc<InnerRecordStream>);
 struct InnerRecordStream {
     handle: ReactorHandle,
     info: protocol::CreateRecordStreamReply,
+    deleted: AtomicBool,
     start_notify: futures::future::Shared<oneshot::Receiver<()>>,
 }
 
@@ -40,6 +48,7 @@ impl RecordStream {
         Ok(Self(Arc::new(InnerRecordStream {
             handle,
             info,
+            deleted: AtomicBool::new(false),
             start_notify: start_rx.shared(),
         })))
     }
@@ -141,11 +150,22 @@ impl RecordStream {
     }
 
     /// Deletes the stream from the server.
+    ///
+    /// If a clone already asked for that, this returns `Ok` without waiting for it to finish.
     pub async fn delete(self) -> ClientResult<()> {
-        self.0
-            .handle
-            .delete_record_stream(self.0.info.channel)
-            .await
+        self.0.delete().await
+    }
+}
+
+impl InnerRecordStream {
+    /// Deletes the stream unless that was already asked for. The server can give the channel of a
+    /// deleted stream to the next one, which a second delete would hit instead.
+    async fn delete(&self) -> ClientResult<()> {
+        if self.deleted.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        self.handle.delete_record_stream(self.info.channel).await
     }
 }
 
@@ -153,9 +173,6 @@ impl Drop for InnerRecordStream {
     fn drop(&mut self) {
         // Sends the delete command to the server, but doesn't wait for the
         // response.
-        let _ = self
-            .handle
-            .delete_record_stream(self.info.channel)
-            .now_or_never();
+        let _ = self.delete().now_or_never();
     }
 }
