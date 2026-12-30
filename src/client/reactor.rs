@@ -261,6 +261,9 @@ impl ReactorHandle {
 pub(super) const WAKER: mio::Token = mio::Token(0);
 pub(super) const SOCKET: mio::Token = mio::Token(1);
 
+/// How much is read off the socket at a time.
+const READ_SIZE: usize = 64 * 1024;
+
 pub(super) struct Reactor {
     socket: UnixStream,
     poll: mio::Poll,
@@ -270,6 +273,8 @@ pub(super) struct Reactor {
     protocol_version: u16,
 
     write_buf: Vec<u8>,
+    /// Where each read lands before its bytes join `read_buf`, so a read clears no memory.
+    scratch: Box<[u8]>,
     read_buf: Vec<u8>,
     in_progress_read: Option<protocol::Descriptor>,
 }
@@ -299,6 +304,7 @@ impl Reactor {
             protocol_version,
 
             write_buf: Vec::new(),
+            scratch: vec![0; READ_SIZE].into_boxed_slice(),
             read_buf: Vec::new(),
             in_progress_read: None,
         };
@@ -340,16 +346,10 @@ impl Reactor {
         use io::Read;
 
         'read: loop {
-            let off = self.read_buf.len();
-            self.read_buf.resize(off + 1024 * 1024, 0);
-
-            match self.socket.read(&mut self.read_buf[off..]) {
+            match self.socket.read(&mut self.scratch) {
                 Ok(0) => return Err(ClientError::Disconnected),
-                Ok(n) => self.read_buf.truncate(off + n),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    self.read_buf.truncate(off);
-                    return Ok(());
-                }
+                Ok(n) => self.read_buf.extend_from_slice(&self.scratch[..n]),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(err) => return Err(err.into()),
             };
 
