@@ -440,6 +440,12 @@ impl Reactor {
                     log::error!("unknown stream: {channel}");
                 }
             }
+            // Dropping the stream's state drops its `eof_notify`, which ends `source_eof` with
+            // `Disconnected`.
+            protocol::Command::PlaybackStreamKilled(channel) => {
+                log::debug!("stream killed by the server: {channel}");
+                state.playback_streams.remove(&channel);
+            }
             _ => log::debug!("ignoring unexpected command: {cmd:?}"),
         }
     }
