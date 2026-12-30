@@ -273,6 +273,10 @@ pub(super) struct Reactor {
     protocol_version: u16,
 
     write_buf: Vec<u8>,
+    /// Whether the poll also waits for room in the socket, which it does only while `write_buf`
+    /// has something left. The socket has room again after every write, so waiting for it all
+    /// the time would wake the thread once more for each.
+    awaiting_room: bool,
     /// Where each read lands before its bytes join `read_buf`, so a read clears no memory.
     scratch: Box<[u8]>,
     read_buf: Vec<u8>,
@@ -286,11 +290,8 @@ impl Reactor {
     ) -> Result<ReactorHandle, ClientError> {
         let poll = mio::Poll::new()?;
         let waker = Arc::new(Waker(mio::Waker::new(poll.registry(), WAKER)?));
-        poll.registry().register(
-            &mut socket,
-            SOCKET,
-            mio::Interest::READABLE | mio::Interest::WRITABLE,
-        )?;
+        poll.registry()
+            .register(&mut socket, SOCKET, mio::Interest::READABLE)?;
 
         let state = Arc::new(Mutex::new(ReactorState::default()));
 
@@ -304,6 +305,7 @@ impl Reactor {
             protocol_version,
 
             write_buf: Vec::new(),
+            awaiting_room: false,
             scratch: vec![0; READ_SIZE].into_boxed_slice(),
             read_buf: Vec::new(),
             in_progress_read: None,
@@ -339,7 +341,26 @@ impl Reactor {
             // Handle any requested writes.
             self.write_streams()?;
             self.write_commands()?;
+            self.await_room()?;
         }
+    }
+
+    /// Has the poll wait for room in the socket if the last write did not fit, and stop once it
+    /// did. Asking again reports room that is there already, so none is missed in between.
+    fn await_room(&mut self) -> Result<(), ClientError> {
+        let blocked = !self.write_buf.is_empty();
+        if blocked == self.awaiting_room {
+            return Ok(());
+        }
+        self.awaiting_room = blocked;
+        let interest = match blocked {
+            true => mio::Interest::READABLE | mio::Interest::WRITABLE,
+            false => mio::Interest::READABLE,
+        };
+        self.poll
+            .registry()
+            .reregister(&mut self.socket, SOCKET, interest)?;
+        Ok(())
     }
 
     fn recv(&mut self) -> Result<(), ClientError> {
