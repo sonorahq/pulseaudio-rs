@@ -261,6 +261,9 @@ impl ReactorHandle {
 pub(super) const WAKER: mio::Token = mio::Token(0);
 pub(super) const SOCKET: mio::Token = mio::Token(1);
 
+/// How much is read off the socket at a time.
+const READ_SIZE: usize = 64 * 1024;
+
 pub(super) struct Reactor {
     socket: UnixStream,
     poll: mio::Poll,
@@ -270,6 +273,12 @@ pub(super) struct Reactor {
     protocol_version: u16,
 
     write_buf: Vec<u8>,
+    /// Whether the poll also waits for room in the socket, which it does only while `write_buf`
+    /// has something left. The socket has room again after every write, so waiting for it all
+    /// the time would wake the thread once more for each.
+    awaiting_room: bool,
+    /// Where each read lands before its bytes join `read_buf`, so a read clears no memory.
+    scratch: Box<[u8]>,
     read_buf: Vec<u8>,
     in_progress_read: Option<protocol::Descriptor>,
 }
@@ -281,11 +290,8 @@ impl Reactor {
     ) -> Result<ReactorHandle, ClientError> {
         let poll = mio::Poll::new()?;
         let waker = Arc::new(Waker(mio::Waker::new(poll.registry(), WAKER)?));
-        poll.registry().register(
-            &mut socket,
-            SOCKET,
-            mio::Interest::READABLE | mio::Interest::WRITABLE,
-        )?;
+        poll.registry()
+            .register(&mut socket, SOCKET, mio::Interest::READABLE)?;
 
         let state = Arc::new(Mutex::new(ReactorState::default()));
 
@@ -299,6 +305,8 @@ impl Reactor {
             protocol_version,
 
             write_buf: Vec::new(),
+            awaiting_room: false,
+            scratch: vec![0; READ_SIZE].into_boxed_slice(),
             read_buf: Vec::new(),
             in_progress_read: None,
         };
@@ -333,23 +341,36 @@ impl Reactor {
             // Handle any requested writes.
             self.write_streams()?;
             self.write_commands()?;
+            self.await_room()?;
         }
+    }
+
+    /// Has the poll wait for room in the socket if the last write did not fit, and stop once it
+    /// did. Asking again reports room that is there already, so none is missed in between.
+    fn await_room(&mut self) -> Result<(), ClientError> {
+        let blocked = !self.write_buf.is_empty();
+        if blocked == self.awaiting_room {
+            return Ok(());
+        }
+        self.awaiting_room = blocked;
+        let interest = match blocked {
+            true => mio::Interest::READABLE | mio::Interest::WRITABLE,
+            false => mio::Interest::READABLE,
+        };
+        self.poll
+            .registry()
+            .reregister(&mut self.socket, SOCKET, interest)?;
+        Ok(())
     }
 
     fn recv(&mut self) -> Result<(), ClientError> {
         use io::Read;
 
         'read: loop {
-            let off = self.read_buf.len();
-            self.read_buf.resize(off + 1024 * 1024, 0);
-
-            match self.socket.read(&mut self.read_buf[off..]) {
+            match self.socket.read(&mut self.scratch) {
                 Ok(0) => return Err(ClientError::Disconnected),
-                Ok(n) => self.read_buf.truncate(off + n),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    self.read_buf.truncate(off);
-                    return Ok(());
-                }
+                Ok(n) => self.read_buf.extend_from_slice(&self.scratch[..n]),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(err) => return Err(err.into()),
             };
 
@@ -439,6 +460,12 @@ impl Reactor {
                 } else {
                     log::error!("unknown stream: {channel}");
                 }
+            }
+            // Dropping the stream's state drops its `eof_notify`, which ends `source_eof` with
+            // `Disconnected`.
+            protocol::Command::PlaybackStreamKilled(channel) => {
+                log::debug!("stream killed by the server: {channel}");
+                state.playback_streams.remove(&channel);
             }
             _ => log::debug!("ignoring unexpected command: {cmd:?}"),
         }
